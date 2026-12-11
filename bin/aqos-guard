@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""aqos-guard — keeps a steering box responsive when heavy work runs on it anyway. It never kills anything.
+
+Why: a steering box runs the agent threads and the tunnel a human uses to reach them. One build or headless browser
+started there by an agent can starve it. Heavy work belongs in `aqos-heavy`; this guard is the safety net.
+
+Every AQOS_GUARD_EVERY seconds (15): when load1 per core > AQOS_GUARD_LOAD (1.5) or MemAvailable < AQOS_GUARD_MIN_MB
+(1536), every process of this user whose name is in AQOS_GUARD_NAMES (or whose command line matches AQOS_GUARD_ARGS)
+and that still runs above nice 19 is reniced to 19 and set to idle IO, by exact PID and every thread of it.
+Processes matching AQOS_GUARD_NEVER are never touched. Then:
+  - one keyed status line through aqos-report (place AQOS_GUARD_PLACE, key guard-<host>), edited as things change;
+  - the agent thread behind each job (env var AQOS_THREAD_ENV of the process or an ancestor) is told once per
+    AQOS_GUARD_TELL_SEC (1800) through AQOS_NOTIFY_THREAD_CMD <thread> <text> to move the job to aqos-heavy.
+Usage:  aqos-guard [--once]          (run as a user service; --once for one tick)
+Env: AQOS_HOME, AQOS_GUARD_* above, AQOS_GUARD_DRY=1 (log only: change nothing, post nothing), AQOS_THREAD_ENV,
+     AQOS_NOTIFY_THREAD_CMD. Log: $AQOS_HOME/logs/aqos-guard.log.
+Exit: 0, or 2 on usage errors.
+"""
+import argparse
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+DEFAULT_NAMES = ("tsc,cargo,rustc,cc1,cc1plus,ld,lld,webpack,esbuild,vite,rollup,jest,vitest,pytest,chrome,chromium,"
+                 "headless_shell,ffmpeg,gradle,javac,xcodebuild,buildkitd,blender")
+DEFAULT_ARGS = r"\bgo (build|test|vet)\b|\bnext build\b|\b(npm|pnpm|yarn) (run )?build\b|\bdocker (build|buildx)\b|\bplaywright\b"
+DEFAULT_NEVER = r"sshd|tailscaled|cloudflared|systemd|dbus|aqos-guard|aqos-heavy|--watch\b"
+
+
+def config():
+    return {"load": C.env_float("AQOS_GUARD_LOAD", 1.5), "min_mb": C.env_int("AQOS_GUARD_MIN_MB", 1536),
+            "names": {n.strip() for n in C.env_str("AQOS_GUARD_NAMES", DEFAULT_NAMES).split(",") if n.strip()},
+            "args": re.compile(C.env_str("AQOS_GUARD_ARGS", DEFAULT_ARGS)),
+            "never": re.compile(C.env_str("AQOS_GUARD_NEVER", DEFAULT_NEVER)),
+            "tell_sec": C.env_int("AQOS_GUARD_TELL_SEC", 1800), "post_sec": C.env_int("AQOS_GUARD_POST_SEC", 900)}
+
+
+# ------------------------------------------------------------------ pure decisions (unit-tested)
+def is_heavy(p, cfg):
+    args = p.get("args") or ""
+    if not args or cfg["never"].search(args):
+        return False
+    exe = os.path.basename(args.split(" ", 1)[0])
+    return p.get("comm") in cfg["names"] or exe in cfg["names"] or bool(cfg["args"].search(args))
+
+
+def decide(sample, procs, cfg, uid, self_pid=None):
+    """sample {load1, ncpu, mem_mb}; procs [{pid, uid, nice, comm, args, thread, cwd}].
+    Returns {'hot': bool, 'renice': [pid...], 'jobs': {key: {'thread','cwd','pids'}}}."""
+    hot = sample["load1"] / max(sample["ncpu"], 1) > cfg["load"] or sample["mem_mb"] < cfg["min_mb"]
+    out = {"hot": hot, "renice": [], "jobs": {}}
+    if not hot:
+        return out
+    for p in procs:
+        if p["uid"] != uid or p["pid"] == self_pid or p.get("nice", 0) >= 19 or not is_heavy(p, cfg):
+            continue
+        out["renice"].append(p["pid"])
+        key = p.get("thread") or p.get("cwd") or "?"
+        j = out["jobs"].setdefault(key, {"thread": p.get("thread") or "", "cwd": p.get("cwd") or "", "pids": []})
+        j["pids"].append(p["pid"])
+    return out
+
+
+def plan_notices(state, d, now, cfg, host, sample):
+    """What to say: (status text or None, [(thread, text)]). Updates state (sent times, last signature)."""
+    tells, text = [], None
+    if not d["hot"]:
+        if state.pop("warned", False):
+            text = "guard %s: calm again (load %.1f on %d cores, %d MB free)." % (host, sample["load1"], sample["ncpu"], sample["mem_mb"])
+        state.pop("sig", None)
+        return text, tells
+    if not d["jobs"]:
+        return None, tells
+    sig = "|".join(sorted(d["jobs"]))
+    if sig != state.get("sig") or now - state.get("posted", 0) > cfg["post_sec"]:
+        parts = ["%s in %s (%d proc)" % (("thread " + j["thread"]) if j["thread"] else "no thread", j["cwd"] or "?", len(j["pids"]))
+                 for j in d["jobs"].values()]
+        text = ("guard %s: load %.1f on %d cores, %d MB free. Heavy work on a steering box, reniced to 19 + idle IO "
+                "(nothing killed): %s. Run heavy work with aqos-heavy." % (host, sample["load1"], sample["ncpu"],
+                                                                           sample["mem_mb"], "; ".join(parts)))
+        state.update(sig=sig, posted=now, warned=True)
+    sent = state.setdefault("sent", {})
+    for j in d["jobs"].values():
+        t = j["thread"]
+        if t and (t not in sent or now - sent[t] >= cfg["tell_sec"]):
+            sent[t] = now
+            tells.append((t, "[aqos-guard %s] Your job in %s is heavy work on a steering box. It was reniced to 19 and idle IO; "
+                             "nothing was killed. Let it finish or stop it yourself, and run heavy work as `aqos-heavy <cmd>`."
+                          % (host, j["cwd"] or "?")))
+    return text, tells
+
+
+# ------------------------------------------------------------------ /proc readers and actions
+def _rd(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def sample_now():
+    mem = 10 ** 6
+    for line in _rd("/proc/meminfo").splitlines():
+        if line.startswith("MemAvailable:"):
+            mem = int(line.split()[1]) // 1024
+    return {"load1": float((_rd("/proc/loadavg") or "0").split()[0]), "ncpu": os.cpu_count() or 1, "mem_mb": mem}
+
+
+def read_procs(thread_env):
+    table = {}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        st = _rd("/proc/%s/stat" % d)
+        try:
+            rest = st.rsplit(")", 1)[1].split()
+            table[int(d)] = {"pid": int(d), "comm": st[st.index("(") + 1:st.rindex(")")], "ppid": int(rest[1]),
+                             "nice": int(rest[16]), "uid": os.stat("/proc/" + d).st_uid,
+                             "args": _rd("/proc/%s/cmdline" % d).replace("\0", " ").strip()}
+        except (ValueError, IndexError, OSError):
+            continue
+    for p in table.values():
+        try:
+            p["cwd"] = os.readlink("/proc/%d/cwd" % p["pid"])
+        except OSError:
+            p["cwd"] = ""
+        q, hops, p["thread"] = p["pid"], 0, ""
+        while q in table and hops < 40 and not p["thread"]:
+            for kv in _rd("/proc/%d/environ" % q).split("\0"):
+                if kv.startswith(thread_env + "="):
+                    p["thread"] = kv.split("=", 1)[1]
+            q, hops = table[q]["ppid"], hops + 1
+    return list(table.values())
+
+
+def calm(pid, dry):
+    """renice 19 + idle IO on every thread of pid (never a signal)."""
+    try:
+        tids = [int(t) for t in os.listdir("/proc/%d/task" % pid)]
+    except OSError:
+        return
+    for tid in tids:
+        if dry:
+            continue
+        try:
+            os.setpriority(os.PRIO_PROCESS, tid, 19)
+        except OSError:
+            pass
+        subprocess.run(["ionice", "-c3", "-p", str(tid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def tick(state, dry):
+    cfg, host = config(), socket.gethostname().split(".")[0]
+    sample = sample_now()
+    procs = read_procs(C.env_str("AQOS_THREAD_ENV", "AQOS_THREAD_ID")) if sample["load1"] / sample["ncpu"] > cfg["load"] \
+        or sample["mem_mb"] < cfg["min_mb"] else []
+    d = decide(sample, procs, cfg, os.getuid(), os.getpid())
+    for pid in d["renice"]:
+        calm(pid, dry)
+        C.log("aqos-guard", "%sreniced %d (load %.2f, %d MB)" % ("DRY " if dry else "", pid, sample["load1"], sample["mem_mb"]))
+    text, tells = plan_notices(state, d, time.time(), cfg, host, sample)
+    if text:
+        C.log("aqos-guard", ("DRY post: " if dry else "post: ") + text)
+        if not dry:
+            subprocess.run([sys.executable, C.tool_path("aqos-report"), "post", C.env_str("AQOS_GUARD_PLACE", "status"),
+                            text, "--key", "guard-" + host], capture_output=True, timeout=60)
+    for thread, msg in tells:
+        ok, detail = (True, "dry") if dry else C.notify_thread(thread, msg)
+        C.log("aqos-guard", "tell %s: %s" % (thread, "ok" if ok else detail))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-guard", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--once", action="store_true")
+    a = ap.parse_args(argv)
+    dry = C.env_str("AQOS_GUARD_DRY") == "1"
+    sp = C.home("guard.json")
+    state = C.load_json(sp, {}) or {}
+    while True:
+        try:
+            tick(state, dry)
+            if not dry:
+                C.save_json(sp, state)
+        except Exception as e:  # a bad /proc read must never stop the guard
+            C.log("aqos-guard", "tick error: %r" % e)
+        if a.once:
+            return 0
+        time.sleep(C.env_int("AQOS_GUARD_EVERY", 15))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

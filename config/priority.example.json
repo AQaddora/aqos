@@ -1,0 +1,16 @@
+{
+  "default": 5,
+  "few": 2,
+  "reserve_upto": 2,
+  "room_ceiling": 90,
+  "five_hour_ceiling": 95,
+  "max_load_per_core": 0.9,
+  "max_disk_pct": 80,
+  "projects": [
+    {"name": "fleet-control", "priority": 1, "match": "fleet[-_ ]?control"},
+    {"name": "acme-api", "priority": 2},
+    {"name": "acme-web", "priority": 3},
+    {"name": "acme-docs", "priority": 6},
+    {"name": "orgb-portal", "priority": 3, "scope": "org-b", "match": "orgb[-_ ]?portal"}
+  ]
+}

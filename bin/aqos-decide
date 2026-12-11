@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""aqos-decide — decision cards for the human who owns the fleet.
+
+Why: agents hit questions only a person can settle. Each one becomes ONE card with 2-3 lettered options and a
+recommendation; the ruling is recorded and relayed back to the agent thread that asked. Asking again with the same id
+edits the card, so a retrying agent never spams a second one.
+
+Usage:
+  aqos-decide ask <id> "<question>" "<A>" "<B>" ["<C>"] --rec X [--context TEXT] [--owner THREAD]
+  aqos-decide list                              open decisions
+  aqos-decide rule <id> <A|B|C> [--note N] [--by NAME]
+  aqos-decide render [--out FILE]               static HTML page (open + ruled), default $AQOS_HOME/decisions/index.html
+Cards go through aqos-report (place AQOS_DECIDE_PLACE, default "decisions", key decision-<id>); on the telegram backend
+they carry inline buttons whose callback data is "decide:<id>:<letter>" — a button handler calls `aqos-decide rule`.
+Rulings go to the owner thread as "RULING <id>: <X> — <label>" through AQOS_NOTIFY_THREAD_CMD <thread> <text>.
+State: $AQOS_HOME/decisions/pending.json, answers.json.
+Env: AQOS_HOME, AQOS_DECIDE_PLACE, AQOS_NOTIFY_THREAD_CMD (+ aqos-report's).
+Exit: 0 ok, 1 failed (unknown id, already ruled, card not posted), 2 usage.
+"""
+import argparse
+import html
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+LETTERS = "ABC"
+
+
+class DecideError(Exception):
+    """Unknown id or already ruled (exit 1)."""
+
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def paths():
+    return C.home("decisions", "pending.json"), C.home("decisions", "answers.json")
+
+
+def card_text(d, ruling=None):
+    lines = ["DECISION %s%s" % (d["id"], (" · for %s" % d["owner"]) if d.get("owner") else ""), "", d["question"]]
+    if d.get("context"):
+        lines += ["", d["context"]]
+    lines.append("")
+    for i, lab in enumerate(d["options"]):
+        x = LETTERS[i]
+        lines.append("%s · %s%s" % (x, lab, "  (recommended)" if x == d["rec"] else ""))
+    if ruling:
+        lines += ["", "RULED %s — %s%s" % (ruling["letter"], ruling["label"], ("  · " + ruling["note"]) if ruling.get("note") else "")]
+    return "\n".join(lines)
+
+
+def buttons(d):
+    return [[{"text": "%s · %s" % (LETTERS[i], lab[:28]), "callback_data": "decide:%s:%s" % (d["id"], LETTERS[i])}
+             for i, lab in enumerate(d["options"])]]
+
+
+def report_poster(d, text, btns):
+    """Post/edit the card with aqos-report (keyed, so a re-ask or a ruling edits the same message)."""
+    report = C.load_tool("aqos-report")
+    place = C.env_str("AQOS_DECIDE_PLACE", "decisions")
+    try:
+        st, _ = report.run(lambda s, be: report.post(s, be, place, text, key="decision-" + d["id"], buttons=btns))
+    except RuntimeError as e:
+        return False, str(e)
+    return True, st
+
+
+def ask(did, question, options, rec, context=None, owner=None, poster=report_poster, now=None):
+    """Create or edit a pending decision. Returns (status, card status)."""
+    if not ID_RE.match(did):
+        raise ValueError("bad id %r" % did)
+    if not 2 <= len(options) <= 3:
+        raise ValueError("need 2 or 3 options")
+    rec = rec.upper()
+    if rec not in LETTERS[:len(options)]:
+        raise ValueError("--rec must be one of %s" % LETTERS[:len(options)])
+    now = time.time() if now is None else now
+    pend_p, ans_p = paths()
+    with C.locked(pend_p):
+        pending = C.load_json(pend_p, {}) or {}
+        if any(a["id"] == did for a in C.load_json(ans_p, []) or []):
+            raise DecideError("%s is already ruled" % did)
+        prev = pending.get(did)
+        d = {"id": did, "question": question, "options": list(options), "rec": rec, "context": context or "",
+             "owner": owner or (prev or {}).get("owner", ""), "asked": (prev or {}).get("asked", now), "updated": now}
+        pending[did] = d
+        C.save_json(pend_p, pending)
+    ok, detail = poster(d, card_text(d), buttons(d))
+    return ("edited" if prev else "asked"), (detail if ok else "card not posted: " + detail)
+
+
+def rule(did, letter, note=None, by=None, poster=report_poster, notify=C.notify_thread, now=None):
+    """Record a ruling, edit the card, relay to the owner. Returns the answer record."""
+    now = time.time() if now is None else now
+    pend_p, ans_p = paths()
+    with C.locked(pend_p):
+        pending = C.load_json(pend_p, {}) or {}
+        d = pending.get(did)
+        if not d:
+            raise DecideError("no open decision %s" % did)
+        letter = letter.upper()
+        if letter not in LETTERS[:len(d["options"])]:
+            raise ValueError("letter must be one of %s" % LETTERS[:len(d["options"])])
+        ans = {"id": did, "question": d["question"], "options": d["options"], "rec": d["rec"], "owner": d.get("owner", ""),
+               "letter": letter, "label": d["options"][LETTERS.index(letter)], "note": note or "",
+               "by": by or os.environ.get("USER", "?"), "asked": d["asked"], "ruled": now}
+        answers = C.load_json(ans_p, []) or []
+        answers.append(ans)
+        C.save_json(ans_p, answers)
+        del pending[did]
+        C.save_json(pend_p, pending)
+    poster(d, card_text(d, ans), None)
+    if d.get("owner"):
+        msg = "RULING %s: %s — %s%s" % (did, letter, ans["label"], (" (note: %s)" % note) if note else "")
+        ok, detail = notify(d["owner"], msg)
+        ans["relayed"] = ok
+        if not ok:
+            C.log("aqos-decide", "relay to %s failed: %s" % (d["owner"], detail))
+    return ans
+
+
+def render(out=None):
+    pend_p, ans_p = paths()
+    pending = sorted((C.load_json(pend_p, {}) or {}).values(), key=lambda d: d["asked"])
+    answers = sorted(C.load_json(ans_p, []) or [], key=lambda a: -a["ruled"])
+    e = html.escape
+
+    def card(d, a=None):
+        opts = "".join("<li%s>%s · %s%s</li>" % (' class="won"' if a and a["letter"] == LETTERS[i] else "", LETTERS[i], e(o),
+                                                  " <em>(recommended)</em>" if LETTERS[i] == d["rec"] else "")
+                       for i, o in enumerate(d["options"]))
+        ctx = "<p class=ctx>%s</p>" % e(d["context"]) if d.get("context") else ""
+        foot = ("<p class=meta>Ruled %s by %s %s%s</p>" % (e(a["letter"]), e(a["by"]), C.iso(a["ruled"]),
+                                                        (" · " + e(a["note"])) if a["note"] else "")) if a else \
+            "<p class=meta>Asked %s%s</p>" % (C.iso(d["asked"]), (" · for " + e(d["owner"])) if d.get("owner") else "")
+        return "<article><h3>%s</h3><p>%s</p>%s<ul>%s</ul>%s</article>" % (e(d["id"]), e(d["question"]), ctx, opts, foot)
+
+    page = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<title>Decisions</title><style>body{font:15px/1.5 system-ui,sans-serif;max-width:820px;margin:0 auto;padding:16px}"
+            "article{border:1px solid #ccc;border-radius:8px;padding:8px 14px;margin:10px 0}.won{font-weight:600}"
+            ".meta,.ctx{color:#666;font-size:13px}@media(prefers-color-scheme:dark){body{background:#111;color:#eee}"
+            ".meta,.ctx{color:#aaa}}</style><h1>Decisions</h1><p class=meta>Updated %s</p><h2>Open (%d)</h2>%s<h2>Ruled (%d)</h2>%s"
+            % (C.iso(), len(pending), "".join(card(d) for d in pending) or "<p>None.</p>",
+               len(answers), "".join(card(a, a) for a in answers) or "<p>None.</p>"))
+    out = out or C.home("decisions", "index.html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(page)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-decide", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("ask")
+    p.add_argument("id")
+    p.add_argument("question")
+    p.add_argument("options", nargs="+")
+    p.add_argument("--rec", required=True)
+    p.add_argument("--context")
+    p.add_argument("--owner")
+    sub.add_parser("list")
+    r = sub.add_parser("rule")
+    r.add_argument("id")
+    r.add_argument("letter")
+    r.add_argument("--note")
+    r.add_argument("--by")
+    sub.add_parser("render").add_argument("--out")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "ask":
+            st, card = ask(a.id, a.question, a.options, a.rec, a.context, a.owner)
+            print("%s %s (card: %s)" % (st, a.id, card))
+            return 1 if card.startswith("card not posted") else 0
+        if a.cmd == "list":
+            for d in sorted((C.load_json(paths()[0], {}) or {}).values(), key=lambda d: d["asked"]):
+                print("%s  %s  rec %s  %s%s" % (d["id"], C.iso(d["asked"]), d["rec"], d["question"][:90],
+                                               ("  [%s]" % d["owner"]) if d.get("owner") else ""))
+        elif a.cmd == "rule":
+            ans = rule(a.id, a.letter, a.note, a.by)
+            print("ruled %s: %s — %s%s" % (a.id, ans["letter"], ans["label"],
+                                          "" if not ans["owner"] else ("; relayed to %s" % ans["owner"]) if ans.get("relayed")
+                                          else "; relay to %s FAILED (see log)" % ans["owner"]))
+        elif a.cmd == "render":
+            print(render(a.out))
+    except ValueError as e:
+        print("aqos-decide: %s" % e, file=sys.stderr)
+        return 2
+    except DecideError as e:
+        print("aqos-decide: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

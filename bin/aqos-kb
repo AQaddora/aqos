@@ -1,0 +1,204 @@
+#!/usr/bin/env python3
+"""aqos-kb — the fleet's knowledge base as its memory: plain markdown files any agent (or human) can read and grep.
+
+Why: agents forget between sessions. Rules, traps and runbooks go in one shared KB instead of per-agent memory files,
+and every new session starts from `aqos-kb now`.
+
+Layout: $AQOS_KB_DIR (default $AQOS_HOME/kb)/<category>/<slug>.md, each with a front matter block:
+  ---
+  title: Never build on a steering box
+  category: DOCTRINE            (DOCTRINE | RUNBOOK | TRAP | REFERENCE | PROJECT)
+  severity: STANDING            (RED | STANDING | NORMAL)
+  project: acme-web
+  updated: 2026-01-01T00:00:00Z
+  ---
+Usage:
+  aqos-kb put "<title>" [--category C] [--severity S] [--project P] < body.md    create or replace (keeps unset fields)
+  aqos-kb append "<title>" [--category C] [--project P] < text.md                add to the end (creates if missing)
+  aqos-kb get "<title>"                                                         print the entry
+  aqos-kb search "<words>" [--limit 10]                                         ranked: title > summary > body
+  aqos-kb now [--limit N]                                                       write NOW.md (RED/STANDING + newest N) and print it
+Env: AQOS_HOME, AQOS_KB_DIR, AQOS_KB_NOW_N (10).
+Exit: 0 ok, 1 not found, 2 usage.
+"""
+import argparse
+import hashlib
+import os
+import re
+import sys
+import unicodedata
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+CATEGORIES = ("DOCTRINE", "RUNBOOK", "TRAP", "REFERENCE", "PROJECT")
+SEVERITIES = ("RED", "STANDING", "NORMAL")
+FIELDS = ("title", "category", "severity", "project", "updated")
+
+
+def kb_dir():
+    d = os.path.expanduser(C.env_str("AQOS_KB_DIR")) if C.env_str("AQOS_KB_DIR") else C.home("kb")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def slugify(title):
+    s = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:80]
+    return s or "entry-" + hashlib.sha1(title.encode()).hexdigest()[:10]   # non-latin titles
+
+
+def parse(text):
+    """(meta dict, body) from a markdown file with an optional front matter block."""
+    m = re.match(r"^---\n(.*?)\n---\n?(.*)$", text, re.S)
+    if not m:
+        return {}, text
+    meta = {}
+    for line in m.group(1).splitlines():
+        k, sep, v = line.partition(":")
+        if sep and k.strip() in FIELDS:
+            meta[k.strip()] = v.strip()
+    return meta, m.group(2).lstrip("\n")
+
+
+def dump(meta, body):
+    head = "\n".join("%s: %s" % (k, " ".join(str(meta.get(k, "")).split())) for k in FIELDS if meta.get(k))
+    return "---\n%s\n---\n\n%s\n" % (head, body.strip())
+
+
+def entries():
+    """Every entry as (path, meta, body)."""
+    root = kb_dir()
+    out = []
+    for cat in sorted(os.listdir(root)):
+        d = os.path.join(root, cat)
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".md"):
+                p = os.path.join(d, f)
+                with open(p, encoding="utf-8") as fh:
+                    meta, body = parse(fh.read())
+                meta.setdefault("title", f[:-3])
+                out.append((p, meta, body))
+    return out
+
+
+def find(title):
+    slug = slugify(title)
+    for p, meta, body in entries():
+        if meta.get("title") == title or os.path.basename(p) == slug + ".md":
+            return p, meta, body
+    return None
+
+
+def put(title, body, category=None, severity=None, project=None, append=False, now=None):
+    """Create or update an entry. Returns ('created'|'updated', path)."""
+    if category and category not in CATEGORIES:
+        raise ValueError("category must be one of " + ", ".join(CATEGORIES))
+    if severity and severity not in SEVERITIES:
+        raise ValueError("severity must be one of " + ", ".join(SEVERITIES))
+    root = kb_dir()
+    lockp = os.path.join(root, ".kb")
+    with C.locked(lockp):
+        hit = find(title)
+        meta, old = (hit[1], hit[2]) if hit else ({"title": title, "category": "REFERENCE", "severity": "NORMAL"}, "")
+        for k, v in (("category", category), ("severity", severity), ("project", project)):
+            if v:
+                meta[k] = v
+        meta["title"] = title
+        meta["updated"] = C.iso(now)
+        if append and old.strip():
+            body = old.rstrip() + "\n\n" + body.strip()
+        path = os.path.join(root, meta["category"].lower(), slugify(title) + ".md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            f.write(dump(meta, body))
+        os.replace(path + ".tmp", path)
+        if hit and hit[0] != path:       # category changed: the entry moved
+            os.remove(hit[0])
+    return ("updated" if hit else "created"), path
+
+
+def summary(body):
+    for line in body.splitlines():
+        s = line.strip().lstrip("#-*> ").strip()
+        if s:
+            return s[:200]
+    return ""
+
+
+def search(words, limit=10):
+    phrase = " ".join(words.lower().split())
+    terms = phrase.split()
+    scored = []
+    for p, meta, body in entries():
+        t, s, b = meta.get("title", "").lower(), summary(body).lower(), body.lower()
+        score = sum(3 * (w in t) + 2 * (w in s) + min(b.count(w), 3) for w in terms)
+        if len(terms) > 1:
+            score += 5 * (phrase in t) + 2 * (phrase in b)
+        if score:
+            scored.append((-score, meta.get("title", ""), meta, body))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return [(m, b) for _, _, m, b in scored[:limit]]
+
+
+def now_text(limit=None):
+    limit = C.env_int("AQOS_KB_NOW_N", 10) if limit is None else limit
+    all_ = [(m, b) for _, m, b in entries()]
+    standing = [x for x in all_ if x[0].get("severity") in ("RED", "STANDING")]
+    standing.sort(key=lambda x: (x[0].get("severity") != "RED", x[0].get("title", "")))
+    newest = sorted(all_, key=lambda x: x[0].get("updated", ""), reverse=True)[:limit]
+    line = lambda m, b: "- **%s** (%s%s) — %s" % (m.get("title"), m.get("category", "?"),  # noqa: E731
+                                                   (", " + m["project"]) if m.get("project") else "", summary(b))
+    out = ["# Current knowledge", "", "_Generated %s from %d entries._" % (C.iso(), len(all_)), "", "## Standing rules"]
+    out += [line(m, b) for m, b in standing] or ["- (none)"]
+    out += ["", "## Recently updated"] + ([line(m, b) for m, b in newest] or ["- (none)"])
+    return "\n".join(out) + "\n"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-kb", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("put", "append"):
+        p = sub.add_parser(name)
+        p.add_argument("title")
+        p.add_argument("--category", choices=CATEGORIES)
+        p.add_argument("--severity", choices=SEVERITIES)
+        p.add_argument("--project")
+    sub.add_parser("get").add_argument("title")
+    s = sub.add_parser("search")
+    s.add_argument("words")
+    s.add_argument("--limit", type=int, default=10)
+    sub.add_parser("now").add_argument("--limit", type=int)
+    a = ap.parse_args(argv)
+    if a.cmd in ("put", "append"):
+        body = sys.stdin.read()
+        if not body.strip():
+            ap.error("body is empty (pipe markdown on stdin)")
+        st, path = put(a.title, body, a.category, a.severity, a.project, append=a.cmd == "append")
+        print("%s %s" % (st, path))
+    elif a.cmd == "get":
+        hit = find(a.title)
+        if not hit:
+            print("aqos-kb: no entry %r" % a.title, file=sys.stderr)
+            return 1
+        with open(hit[0], encoding="utf-8") as f:
+            sys.stdout.write(f.read())
+    elif a.cmd == "search":
+        hits = search(a.words, a.limit)
+        for m, b in hits:
+            print(" · ".join([m.get("title", ""), m.get("category", "-"), m.get("severity", "-"), summary(b)[:140]]))
+        if not hits:
+            print("(no match)")
+            return 1
+    elif a.cmd == "now":
+        text = now_text(a.limit)
+        with open(os.path.join(kb_dir(), "NOW.md"), "w", encoding="utf-8") as f:
+            f.write(text)
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

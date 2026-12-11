@@ -1,0 +1,9 @@
+AQOS
+Copyright 2026 Ahmed Qaddoura (AQaddora)
+
+This product includes material from third parties, each under its own licence:
+
+- skills/humanize-writing: derived from haidrrrry/humanize-ai-writing (MIT). See skills/humanize-writing/NOTICE.md.
+
+Skills linked from skills/README.md (obra/superpowers, mattpocock/skills, heygen-com/hyperframes, anthropics/skills)
+are not copied into this repository; follow their own licences.

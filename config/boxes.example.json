@@ -1,0 +1,8 @@
+{
+  "updated": "2026-01-01T12:00:00Z",
+  "boxes": [
+    {"name": "steer-1", "cores": 4, "load1": 1.2, "disk_used_pct": 55, "projects": ["fleet-control", "acme-web", "acme-api"]},
+    {"name": "steer-2", "cores": 4, "load1": 0.4, "disk_used_pct": 40, "projects": ["acme-web", "acme-docs"]},
+    {"name": "build-1", "cores": 8, "load1": 3.0, "disk_used_pct": 70, "projects": ["*"], "weight": 0.25}
+  ]
+}
