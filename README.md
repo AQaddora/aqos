@@ -15,7 +15,7 @@ arrive as one card with a recommendation. A shared knowledge base so agents stop
 |---|---|
 | [bin/](bin/) | The tools: `aqos-heavy`, `aqos-guard`, `aqos-priority`, `aqos-report`, `aqos-decide`, `aqos-kb`, `aqos-hygiene`, `aqos-notes-relay`. Python 3.10+ stdlib and bash, no dependencies. |
 | [config/](config/) | `aqos.example.env` (every setting, with its default) and example JSON for priorities, accounts, boxes, places and pages. |
-| [skills/](skills/) | Claude Code skills any developer can use: usage limits, shipping iOS to TestFlight, writing that doesn't read as AI, an image gateway, heavy jobs, reporting and decisions. Plus credits and links to the skill sets we use from others. |
+| [skills/](skills/) | Claude Code skills any developer can use: usage limits, shipping iOS to TestFlight, writing that doesn't read as AI, image and model gateways, heavy jobs, reporting and decisions. Plus credits and links to the skill sets we use from others. |
 | [doctrine/](doctrine/PRINCIPLES.md) | The fleet's rules as principles, each with the reason it exists. |
 | [docs/](docs/architecture.md) | How the pieces fit. |
 | [books/](books/) | Two books in English and Arabic: *AQOS Explained* and *The Loop Explained* (CC BY 4.0). |
