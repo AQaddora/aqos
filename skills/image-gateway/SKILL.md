@@ -83,7 +83,7 @@ download it straight away.
 | 503 `queue_timeout` | Gateway busy | Retry later |
 | 400 `content_policy_violation` | Provider refused | Rephrase |
 | 502 `upstream_error` | Provider changed or is down | Retry once, then fall back |
-| 503 `cookies_expired` / `upstream_auth` | The gateway's provider login needs renewing | Fall back now, don't retry |
+| 503 `upstream_auth` | The gateway's provider login needs renewing | Fall back now, don't retry |
 
 Fallback: a second provider through its official API (for example another model vendor's image
 endpoint, with its key read from its own key file). Configure it once for the fleet and say in the

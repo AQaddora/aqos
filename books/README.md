@@ -1,21 +1,21 @@
-# Books the fleet wrote
+# Books
 
-The fleet behind AQOS also wrote a series of books, in English and in Arabic (the Arabic is written natively, not
-translated). Each one teaches a topic through a running example and the fleet's own true stories.
+Two books from the series *Entry Steps to the AI World*, each in English and Arabic. The Arabic is
+written natively, not translated, and follows the same chapter numbers.
 
-The text is not in this repository yet. The books are being reviewed for inclusion one by one; until a title is
-cleared, only its description is here.
+| book | what it covers | English | Arabic |
+|---|---|---|---|
+| AQOS Explained | How a fleet of AI agents is run day to day: dispatch, sessions, the fleet bus, decisions, accounts, QA and deploy on green. The companion to this repository. | [en/](aqos-explained/en/) | [ar/](aqos-explained/ar/) |
+| The Loop Explained | The work loop between a person and an agent, told through Ronza's shop: one prompt, a named session, memory, skills, reviews, a second agent, before-and-after pictures, deploy on green. | [en/](the-loop-explained/en/) | [ar/](the-loop-explained/ar/) |
 
-| book | what it covers |
-|---|---|
-| AQOS Explained | How a fleet of AI agents is run day to day: steerers, helpers, queues, decisions and memory. The companion to this repository. |
-| Orbiteer Explained | The self-hosted product built from the same fleet: what it is, how a small studio would install and run it. |
-| The Loop Explained | The work loop between agent lanes: briefs, contracts between lanes, reviews and hand-offs. |
-| Agentic Software: Loops, Tools and Trust | Building software where agents call tools: loops, tool design, and when to trust the output. |
-| Prompts Explained | Writing prompts that hold up, worked through on a small bakery website. |
-| Terminal Explained | The command line from zero, for people who will drive agents from it. |
-| GitHub Explained | Repositories, branches, pull requests and review, as a fleet uses them. |
-| Servers Explained | Putting a site on a server: SSH, services, logs, backups, worked on a bakery site. |
-| DevTools Explained | Browser developer tools, one part for everyone and one part for developers. |
-| How to Learn Anything by Building It with AI | A method for learning a new field by building in it with an AI partner. |
-| How to Pass the Full Stack Technical Interview | Preparation for full-stack interviews, built from real interview stories. |
+Ronza and Adam are invented. Machine names (`box-1`, `box-2`, `qa-box`) stand in for the real
+hosts. Client and project names are left out on purpose.
+
+Each chapter is a Markdown file; `book.en.json` and `book.ar.json` hold the title page and colophon.
+
+## Licence
+
+The book text in this folder is licensed under
+[Creative Commons Attribution 4.0 International (CC BY 4.0)](LICENSE). Attribute it as:
+"AQOS Explained" / "The Loop Explained" by Ahmed Qaddoura, CC BY 4.0.
+Code samples inside the chapters are under the repository's Apache-2.0 licence.

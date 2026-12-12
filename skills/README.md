@@ -10,7 +10,6 @@ matches the task.
 | [`ios-ship`](ios-ship/SKILL.md) | Ship an iOS app (xcodegen Swift or Expo) to TestFlight from GitHub Actions macOS runners; the traps that each cost a run. Example workflow in `ios-ship/examples/` |
 | [`humanize-writing`](humanize-writing/SKILL.md) | Write prose, in English and Arabic, that doesn't read as machine-written |
 | [`image-gateway`](image-gateway/SKILL.md) | Generate images through a self-hosted OpenAI-compatible gateway, with a fallback provider |
-| [`browser-session-gateway`](browser-session-gateway/SKILL.md) | Integration guide for a private, keyed gateway with an official API first and an optional web-session fallback |
 | [`heavy-jobs`](heavy-jobs/SKILL.md) | Keep builds, tests, browsers and renders off steering boxes; send them through `aqos-heavy` |
 | [`report-and-decide`](report-and-decide/SKILL.md) | Report progress, hand over deliverables and ask for decisions without flooding the operator; uses `aqos-report` and `aqos-decide` |
 
