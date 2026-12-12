@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""aqos-hygiene — the session and PR sweep a steerer runs after each batch of work and before going idle.
+
+Why: agent fleets leak. Finished threads pile up, PRs get superseded and forgotten, and threads that stopped on a
+usage limit sit half-done. This sweep sorts them and prints a plan; it changes only what is safe to change.
+
+  settle        completed threads idle for more than AQOS_SETTLE_AFTER_H hours (default 2)
+  revive        threads not running whose last text shows a usage limit ("weekly limit", "5-hour limit", "usage
+                limit", "rate limit", "429"): continue them on an account with room (`aqos-priority pick-account`)
+  close-cand.   your open PRs superseded by a merged PR (same branch, or same title once "wip"/"v2"/prefixes are
+                stripped), or with no activity for AQOS_PR_STALE_DAYS (default 14). Printed as gh commands, never run.
+  waiting       everything else (running, or idle waiting on a person) is left alone.
+Usage:
+  aqos-hygiene [--org NAME] [--apply] [--post PLACE] [--no-prs]
+    --apply     run AQOS_SETTLE_CMD <box> <thread-id> for each settle item (nothing else is ever applied)
+    --post      post the one-line report with aqos-report (keyed hygiene-<org>, edited on the next sweep)
+Inputs:
+  AQOS_THREADS_CMD  shell command printing JSON lines {"id","box","state":"running|idle|completed","last_text","updated"}
+  AQOS_REPOS        repos for `gh pr list` (space or comma separated, owner/name). gh must be logged in.
+Env: AQOS_ORG, AQOS_SETTLE_AFTER_H, AQOS_PR_STALE_DAYS, AQOS_SETTLE_CMD.
+Last line: "HYGIENE <org>: settled N, close-candidates N, revive N, waiting N".
+Exit: 0 ok, 1 an input command failed, 2 usage.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+LIMIT_RE = re.compile(r"weekly limit|5-hour limit|five-hour limit|usage limit|rate limit|\b429\b", re.I)
+
+
+def _age(v, now):
+    t = C.parse_time(v)
+    return 0.0 if t is None else now - t
+
+
+def classify_threads(threads, now, settle_after_h=2.0):
+    """{'settle': [...], 'revive': [...], 'waiting': [...]} — pure."""
+    out = {"settle": [], "revive": [], "waiting": []}
+    for t in threads:
+        state = t.get("state", "idle")
+        idle_h = _age(t.get("updated"), now) / 3600.0
+        if state != "running" and LIMIT_RE.search(t.get("last_text") or ""):
+            out["revive"].append(t)
+        elif state == "completed" and idle_h >= settle_after_h:
+            out["settle"].append(t)
+        else:
+            out["waiting"].append(t)
+    return out
+
+
+def norm_title(t):
+    t = re.sub(r"^\s*(\[[^\]]*\]\s*)*", "", (t or "").lower())                  # [wip] [draft]
+    t = re.sub(r"^(wip|draft|feat|fix|chore|refactor|docs|test)(\([^)]*\))?!?:\s*", "", t)
+    t = re.sub(r"\b(v\d+|take \d+|again|retry|redo)\b", "", t)
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", t).split())
+
+
+def classify_prs(open_prs, merged_prs, now, stale_days=14):
+    """[(pr, reason)] close candidates — pure. PRs are gh JSON dicts with repo added."""
+    out = []
+    for p in open_prs:
+        sup = [m for m in merged_prs if m.get("repo") == p.get("repo") and m["number"] != p["number"] and
+               (m.get("headRefName") == p.get("headRefName") or
+                (norm_title(m.get("title")) and norm_title(m.get("title")) == norm_title(p.get("title"))))]
+        if sup:
+            out.append((p, "superseded by merged #%d" % sup[0]["number"]))
+            continue
+        age = _age(p.get("updatedAt"), now) / 86400.0
+        if age >= stale_days:
+            out.append((p, "no activity for %d days" % age))
+    return out
+
+
+def fetch_threads():
+    cmd = C.env_str("AQOS_THREADS_CMD")
+    if not cmd:
+        return []
+    r = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("AQOS_THREADS_CMD exited %d" % r.returncode)
+    out = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                pass
+    return out
+
+
+def gh_json(args):
+    r = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise RuntimeError("gh %s failed: %s" % (" ".join(args[:3]), r.stderr.strip()[-160:]))
+    return json.loads(r.stdout or "[]")
+
+
+def fetch_prs():
+    repos = [r for r in re.split(r"[\s,]+", C.env_str("AQOS_REPOS")) if r]
+    open_, merged = [], []
+    for repo in repos:
+        for p in gh_json(["pr", "list", "--repo", repo, "--author", "@me", "--state", "open", "--limit", "100",
+                          "--json", "number,title,headRefName,updatedAt,url"]):
+            open_.append(dict(p, repo=repo))
+        for p in gh_json(["pr", "list", "--repo", repo, "--state", "merged", "--limit", "100",
+                          "--json", "number,title,headRefName,mergedAt"]):
+            merged.append(dict(p, repo=repo))
+    return open_, merged
+
+
+def report_line(org, settled, close, revive, waiting):
+    return "HYGIENE %s: settled %d, close-candidates %d, revive %d, waiting %d" % (org, settled, close, revive, waiting)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-hygiene", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--org", default=C.env_str("AQOS_ORG", "fleet"))
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--post", metavar="PLACE")
+    ap.add_argument("--no-prs", action="store_true")
+    a = ap.parse_args(argv)
+    now, rc = time.time(), 0
+    try:
+        threads = classify_threads(fetch_threads(), now, C.env_float("AQOS_SETTLE_AFTER_H", 2.0))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        print("aqos-hygiene: threads: %s" % e, file=sys.stderr)
+        threads, rc = {"settle": [], "revive": [], "waiting": []}, 1
+    close = []
+    if not a.no_prs:
+        try:
+            close = classify_prs(*fetch_prs(), now, C.env_int("AQOS_PR_STALE_DAYS", 14))
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as e:
+            print("aqos-hygiene: prs: %s" % e, file=sys.stderr)
+            rc = 1
+    settled = 0
+    for t in threads["settle"]:
+        line = "settle   %s %s  (completed, idle since %s)" % (t.get("box", "-"), t["id"], t.get("updated", "?"))
+        if a.apply:
+            ok, detail = C.run_hook("AQOS_SETTLE_CMD", t.get("box", ""), t["id"])
+            settled += ok
+            line += "  -> %s" % ("settled" if ok else "NOT settled: " + detail)
+        print(line)
+    for t in threads["revive"]:
+        print("revive   %s %s  (%s)  -> continue on an account with room: aqos-priority pick-account --box %s"
+              % (t.get("box", "-"), t["id"], (t.get("last_text") or "")[:80].replace("\n", " "), t.get("box", "-")))
+    for p, why in close:
+        print("close?   %s#%d %s  (%s)\n         gh pr close %d --repo %s --comment %s"
+              % (p["repo"], p["number"], p.get("title", "")[:70], why, p["number"], p["repo"],
+                 json.dumps("Closing: %s." % why)))
+    for t in threads["waiting"]:
+        print("leave    %s %s  (%s)" % (t.get("box", "-"), t["id"], t.get("state", "?")))
+    line = report_line(a.org, settled if a.apply else 0, len(close), len(threads["revive"]), len(threads["waiting"]))
+    if not a.apply and threads["settle"]:
+        line += " (%d to settle: run with --apply)" % len(threads["settle"])
+    print(line)
+    if a.post:
+        r = subprocess.run([sys.executable, C.tool_path("aqos-report"), "post", a.post, line, "--key", "hygiene-" + a.org],
+                           capture_output=True, text=True)
+        rc = rc or (r.returncode != 0)
+    return int(rc)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

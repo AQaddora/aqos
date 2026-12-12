@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: Apache-2.0
+# Example: build an xcodegen Swift app and upload it to TestFlight from a GitHub-hosted macOS runner.
+#
+# Copy to .github/workflows/ios-testflight.yml and adjust the env block below.
+# Run it by hand:  gh workflow run ios-testflight.yml --ref main [-f build_number=42] [-f signing=manual]
+#
+# Repository secrets (Settings > Secrets and variables > Actions). Set them over stdin, never on the
+# command line:   gh secret set ASC_KEY_P8 < AuthKey_XXXXXXXXXX.p8
+#   ASC_KEY_ID          App Store Connect API key id
+#   ASC_ISSUER_ID       App Store Connect issuer id
+#   ASC_KEY_P8          the .p8 private key, full text
+#   ASC_APP_ID          the app's numeric Apple id (used to read the highest build number)
+#   APPLE_TEAM_ID       10-character team id
+# Manual signing only (signing=manual):
+#   DIST_CERT_P12_BASE64      Apple Distribution certificate + key, .p12, base64
+#   DIST_CERT_P12_PASSWORD    its password
+#   APPSTORE_PROFILE_BASE64   App Store provisioning profile for the bundle id, base64
+# Optional, only if your app needs it (see trap: placeholder tokens):
+#   MAP_SDK_TOKEN
+
+name: ios-testflight
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Build number. Empty = Apple's highest + 1"
+        required: false
+        default: ""
+      signing:
+        description: "automatic (API key manages signing) or manual (p12 + profile)"
+        required: false
+        default: manual
+        type: choice
+        options: [manual, automatic]
+      xcode:
+        description: "Xcode version installed on the runner image"
+        required: false
+        default: "16.4"
+
+concurrency:
+  group: ios-testflight-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  SCHEME: AcmeApp
+  BUNDLE_ID: com.example.acme
+  # Every Info.plist the project generates. Each gets the same CFBundleVersion.
+  INFO_PLISTS: "AcmeApp/Info.plist AcmeWidget/Info.plist"
+
+jobs:
+  ship:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        env:
+          XCODE_VERSION: ${{ inputs.xcode }}
+        run: |
+          sudo xcode-select -s "/Applications/Xcode_${XCODE_VERSION}.app"
+          xcodebuild -version
+
+      - name: Install the App Store Connect API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          mkdir -p "$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY_PATH"
+          chmod 600 "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Work out the build number
+        env:
+          INPUT_BUILD: ${{ inputs.build_number }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_APP_ID: ${{ secrets.ASC_APP_ID }}
+        run: |
+          if [ -n "$INPUT_BUILD" ]; then
+            BUILD="$INPUT_BUILD"
+          else
+            python3 -m venv "$RUNNER_TEMP/asc-venv"
+            "$RUNNER_TEMP/asc-venv/bin/pip" install --quiet "pyjwt[crypto]"
+            BUILD=$("$RUNNER_TEMP/asc-venv/bin/python" - <<'PY'
+          import json, os, time, urllib.request
+          import jwt
+          key = open(os.environ["ASC_KEY_PATH"]).read()
+          now = int(time.time())
+          token = jwt.encode(
+              {"iss": os.environ["ASC_ISSUER_ID"], "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"},
+              key, algorithm="ES256", headers={"kid": os.environ["ASC_KEY_ID"], "typ": "JWT"})
+          url = ("https://api.appstoreconnect.apple.com/v1/builds"
+                 f"?filter[app]={os.environ['ASC_APP_ID']}&limit=200&fields[builds]=version")
+          highest = 0
+          while url:
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+              with urllib.request.urlopen(req) as r:
+                  page = json.load(r)
+              for b in page.get("data", []):
+                  v = b["attributes"]["version"]
+                  if v.isdigit():
+                      highest = max(highest, int(v))
+              url = page.get("links", {}).get("next")
+          print(highest + 1)
+          PY
+            )
+          fi
+          case "$BUILD" in (''|*[!0-9]*) echo "::error::bad build number '$BUILD'"; exit 1 ;; esac
+          echo "Build number: $BUILD"
+          echo "BUILD_NUMBER=$BUILD" >> "$GITHUB_ENV"
+
+      - name: Write app secrets (optional)
+        env:
+          MAP_SDK_TOKEN: ${{ secrets.MAP_SDK_TOKEN }}
+        run: |
+          # Only if your project reads a token from Secrets.xcconfig. Remove otherwise.
+          if [ -n "$MAP_SDK_TOKEN" ]; then
+            printf 'MAP_SDK_TOKEN = %s\n' "$MAP_SDK_TOKEN" > Secrets.xcconfig
+          fi
+
+      - name: Generate the Xcode project
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+
+      - name: Stamp build number and check the plists
+        run: |
+          for p in $INFO_PLISTS; do
+            [ -f "$p" ] || { echo "::error::missing $p"; exit 1; }
+            /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$p" \
+              || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $BUILD_NUMBER" "$p"
+            enc=$(/usr/libexec/PlistBuddy -c "Print :ITSAppUsesNonExemptEncryption" "$p" 2>/dev/null || echo missing)
+            if [ "$enc" != "false" ]; then
+              echo "::error::$p must set ITSAppUsesNonExemptEncryption to false (got: $enc)"; exit 1
+            fi
+          done
+          # A placeholder token builds fine and ships a broken screen. Fail here instead.
+          if [ -f Secrets.xcconfig ] && grep -qiE 'REPLACE_ME|YOUR_TOKEN|placeholder' Secrets.xcconfig; then
+            echo "::error::Secrets.xcconfig still holds a placeholder"; exit 1
+          fi
+
+      - name: Install signing certificate and profile (manual)
+        if: inputs.signing == 'manual'
+        env:
+          P12_BASE64: ${{ secrets.DIST_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.DIST_CERT_P12_PASSWORD }}
+          PROFILE_BASE64: ${{ secrets.APPSTORE_PROFILE_BASE64 }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PW=$(openssl rand -hex 16)
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -k "$KEYCHAIN" -P "$P12_PASSWORD" \
+            -A -t cert -f pkcs12
+          rm -f "$RUNNER_TEMP/dist.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          PROFILE="$RUNNER_TEMP/app.mobileprovision"
+          printf '%s' "$PROFILE_BASE64" | base64 --decode > "$PROFILE"
+          security cms -D -i "$PROFILE" > "$RUNNER_TEMP/profile.plist"
+          UUID=$(/usr/libexec/PlistBuddy -c "Print :UUID" "$RUNNER_TEMP/profile.plist")
+          NAME=$(/usr/libexec/PlistBuddy -c "Print :Name" "$RUNNER_TEMP/profile.plist")
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$PROFILE" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
+          echo "PROFILE_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+
+      - name: Archive (signed, always)
+        env:
+          SIGNING: ${{ inputs.signing }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          COMMON=(-project "$SCHEME.xcodeproj" -scheme "$SCHEME" -configuration Release
+                  -destination "generic/platform=iOS" -archivePath build/App.xcarchive
+                  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" DEVELOPMENT_TEAM="$TEAM_ID")
+          if [ "$SIGNING" = manual ]; then
+            # These overrides apply to every target. With app extensions, set the profile per
+            # target in project.yml instead and drop PROVISIONING_PROFILE_SPECIFIER here.
+            xcodebuild archive "${COMMON[@]}" \
+              CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+              PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+              OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" | tee build/logs/archive.log
+          else
+            xcodebuild archive "${COMMON[@]}" CODE_SIGN_STYLE=Automatic \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" | tee build/logs/archive.log
+          fi
+
+      - name: Export the .ipa
+        env:
+          SIGNING: ${{ inputs.signing }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          OPTS=build/ExportOptions.plist
+          /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" "$OPTS"
+          /usr/libexec/PlistBuddy -c "Add :destination string export" "$OPTS"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" "$OPTS"
+          /usr/libexec/PlistBuddy -c "Add :uploadSymbols bool true" "$OPTS"
+          if [ "$SIGNING" = manual ]; then
+            /usr/libexec/PlistBuddy -c "Add :signingStyle string manual" "$OPTS"
+            /usr/libexec/PlistBuddy -c "Add :signingCertificate string Apple Distribution" "$OPTS"
+            /usr/libexec/PlistBuddy -c "Add :provisioningProfiles dict" "$OPTS"
+            /usr/libexec/PlistBuddy -c "Add :provisioningProfiles:$BUNDLE_ID string $PROFILE_NAME" "$OPTS"
+            xcodebuild -exportArchive -archivePath build/App.xcarchive \
+              -exportOptionsPlist "$OPTS" -exportPath build/export | tee build/logs/export.log
+          else
+            /usr/libexec/PlistBuddy -c "Add :signingStyle string automatic" "$OPTS"
+            xcodebuild -exportArchive -archivePath build/App.xcarchive \
+              -exportOptionsPlist "$OPTS" -exportPath build/export \
+              -allowProvisioningUpdates \
+              -authenticationKeyPath "$ASC_KEY_PATH" \
+              -authenticationKeyID "$ASC_KEY_ID" \
+              -authenticationKeyIssuerID "$ASC_ISSUER_ID" | tee build/logs/export.log
+          fi
+          ls build/export/*.ipa
+
+      - name: Upload to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -o pipefail
+          IPA=$(ls build/export/*.ipa | head -n 1)
+          # altool finds the key in ~/.appstoreconnect/private_keys/AuthKey_<id>.p8
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" | tee build/logs/upload.log
+          echo "Uploaded build $BUILD_NUMBER. Apple still has to process it; check for state VALID."
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ship-logs
+          path: build/logs/
+          if-no-files-found: ignore
+
+      - name: Clean up keys and keychain
+        if: always()
+        run: |
+          rm -f "$HOME/.appstoreconnect/private_keys/"AuthKey_*.p8
+          if [ -n "${KEYCHAIN:-}" ]; then security delete-keychain "$KEYCHAIN" || true; fi

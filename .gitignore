@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.aqos/
+*.env
+!config/aqos.example.env

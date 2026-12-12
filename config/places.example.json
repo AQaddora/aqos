@@ -1,0 +1,9 @@
+{
+  "places": {
+    "general": {"topic": null, "title": "General"},
+    "fleet": {"topic": 12, "title": "Fleet"},
+    "status": {"topic": 14, "title": "Status"},
+    "decisions": {"topic": 16, "title": "Decisions"},
+    "acme": {"topic": 18, "title": "Acme"}
+  }
+}

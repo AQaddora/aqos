@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""aqos-report — the fleet's one door for reports: progress lines, deliverables, decision cards, an index of shareables.
+
+Why: many agents reporting to one human turns into spam fast. This tool makes "no spam" a property of the pipe:
+  --key K      one message per event: the first post with key K is sent, every later post with K EDITS it.
+  dedupe       the same text to the same place within 24 h is dropped.
+  rate cap     at most AQOS_REPORT_RATE posts per place per AQOS_REPORT_WINDOW_SEC (6 / 10 min); extra posts wait in a
+               queue that `flush` sends later (run it from cron). Edits and replies (--reply-to) skip the cap.
+  --pin        deliverables stay pinned until a human acknowledges them (`ack <id>`).
+
+Usage:
+  aqos-report post <place> <text|-> [--key K] [--pin] [--reply-to ID]     (text '-' = stdin)
+  aqos-report index add <place> <title> <link> [--date YYYY-MM-DD]       one keyed INDEX message per place
+  aqos-report index list <place>
+  aqos-report pins list | ack <id>
+  aqos-report flush                                                      send what the rate cap queued
+Backends (AQOS_REPORT_BACKEND):
+  file (default)  $AQOS_HOME/reports/<place>.md, one block per message; edits rewrite the block in place.
+  telegram        Bot API. Token from the file AQOS_TELEGRAM_TOKEN_FILE (never printed or logged), chat AQOS_TELEGRAM_CHAT_ID,
+                  places -> forum topic ids in AQOS_PLACES_FILE ({"places": {"<place>": {"topic": 12}}}).
+Env: AQOS_HOME, AQOS_REPORT_BACKEND, AQOS_REPORT_RATE, AQOS_REPORT_WINDOW_SEC, AQOS_REPORT_DEDUPE_SEC, AQOS_TELEGRAM_*,
+     AQOS_PLACES_FILE.
+Exit: 0 sent / edited / unchanged / duplicate / queued, 1 failed, 2 usage.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+PLACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+INDEX_KEY = "__index__"
+
+
+def state_path():
+    return C.home("report", "state.json")
+
+
+def empty_state():
+    return {"seq": 0, "posts": {}, "recent": {}, "rate": {}, "queue": [], "pins": {}, "index": {}}
+
+
+# ------------------------------------------------------------------ backends
+class FileBackend:
+    """Messages as blocks in $AQOS_HOME/reports/<place>.md; ids from the state counter."""
+    def __init__(self, state):
+        self.state = state
+
+    def _file(self, place):
+        return C.home("reports", place + ".md")
+
+    def _block(self, mid, text, note=""):
+        return "<!-- aqos:msg %s -->\n**%s**%s\n\n%s\n<!-- /aqos:msg %s -->\n" % (mid, C.iso(), note, text, mid)
+
+    def send(self, place, text, reply_to=None, buttons=None):
+        self.state["seq"] += 1
+        mid = str(self.state["seq"])
+        note = (" (reply to #%s)" % reply_to) if reply_to else ""
+        if buttons:
+            text += "\n\n" + "  ".join("[%s]" % b["text"] for row in buttons for b in row)
+        with open(self._file(place), "a", encoding="utf-8") as f:
+            f.write(self._block(mid, text, " #%s%s" % (mid, note)))
+        return mid
+
+    def edit(self, place, mid, text, buttons=None):
+        p = self._file(place)
+        body = ""
+        if os.path.exists(p):
+            with open(p, encoding="utf-8") as f:
+                body = f.read()
+        if buttons:
+            text += "\n\n" + "  ".join("[%s]" % b["text"] for row in buttons for b in row)
+        pat = re.compile(r"<!-- aqos:msg %s -->\n.*?<!-- /aqos:msg %s -->\n" % (re.escape(mid), re.escape(mid)), re.S)
+        new, n = pat.subn(lambda _m: self._block(mid, text, " #%s (edited)" % mid), body, count=1)
+        if not n:
+            new = body + self._block(mid, text, " #%s (edited)" % mid)
+        with open(p + ".tmp", "w", encoding="utf-8") as f:
+            f.write(new)
+        os.replace(p + ".tmp", p)
+
+    def pin(self, place, mid, on=True):
+        pass  # pins are tracked in state; a markdown file has nothing to pin
+
+
+class TelegramBackend:
+    def __init__(self, state):
+        tf = C.env_str("AQOS_TELEGRAM_TOKEN_FILE")
+        self.chat = C.env_str("AQOS_TELEGRAM_CHAT_ID")
+        if not tf or not self.chat:
+            raise RuntimeError("telegram backend needs AQOS_TELEGRAM_TOKEN_FILE and AQOS_TELEGRAM_CHAT_ID")
+        with open(os.path.expanduser(tf)) as f:
+            self._token = f.read().strip()
+        self.places = (C.load_json(C.env_path("AQOS_PLACES_FILE", "places.json"), {}) or {}).get("places", {})
+
+    def _call(self, method, fields):
+        url = "https://api.telegram.org/bot%s/%s" % (self._token, method)
+        req = urllib.request.Request(url, data=json.dumps(fields).encode(), headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                out = json.load(r)
+        except urllib.error.HTTPError as e:   # the message names the method, never the URL (it holds the token)
+            raise RuntimeError("telegram %s: http %s" % (method, e.code)) from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise RuntimeError("telegram %s: %s" % (method, e.__class__.__name__)) from None
+        if not out.get("ok"):
+            raise RuntimeError("telegram %s: %s" % (method, str(out.get("description"))[:120]))
+        return out.get("result")
+
+    def _base(self, place):
+        f = {"chat_id": self.chat}
+        topic = (self.places.get(place) or {}).get("topic")
+        if topic:
+            f["message_thread_id"] = int(topic)
+        return f
+
+    def send(self, place, text, reply_to=None, buttons=None):
+        f = dict(self._base(place), text=text[:4096], disable_web_page_preview=True)
+        if reply_to:
+            f["reply_to_message_id"] = int(reply_to)
+        if buttons:
+            f["reply_markup"] = {"inline_keyboard": buttons}
+        return str(self._call("sendMessage", f)["message_id"])
+
+    def edit(self, place, mid, text, buttons=None):
+        f = {"chat_id": self.chat, "message_id": int(mid), "text": text[:4096], "disable_web_page_preview": True,
+             "reply_markup": {"inline_keyboard": buttons or []}}
+        self._call("editMessageText", f)
+
+    def pin(self, place, mid, on=True):
+        self._call("pinChatMessage" if on else "unpinChatMessage",
+                   {"chat_id": self.chat, "message_id": int(mid), "disable_notification": True})
+
+
+def backend(state):
+    kind = C.env_str("AQOS_REPORT_BACKEND", "file")
+    if kind == "file":
+        return FileBackend(state)
+    if kind == "telegram":
+        return TelegramBackend(state)
+    raise RuntimeError("unknown AQOS_REPORT_BACKEND %r (file|telegram)" % kind)
+
+
+# ------------------------------------------------------------------ the pipe
+def _digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:20]
+
+
+def rate_ok(state, place, now, consume=True):
+    window, cap = C.env_int("AQOS_REPORT_WINDOW_SEC", 600), C.env_int("AQOS_REPORT_RATE", 6)
+    hits = [t for t in state["rate"].get(place, []) if now - t < window]
+    ok = len(hits) < cap
+    if ok and consume:
+        hits.append(now)
+    state["rate"][place] = hits
+    return ok
+
+
+def post(state, be, place, text, key=None, pin=False, reply_to=None, buttons=None, now=None, from_queue=False):
+    """Returns (status, message id or None). status: sent|edited|unchanged|duplicate|queued."""
+    now = time.time() if now is None else now
+    dd = C.env_int("AQOS_REPORT_DEDUPE_SEC", 86400)
+    state["recent"] = {k: t for k, t in state["recent"].items() if now - t < dd}
+    dig = _digest(text + json.dumps(buttons or []))
+    if key:
+        prev = state["posts"].get("%s:%s" % (place, key))
+        if prev:
+            if prev["hash"] == dig:
+                return "unchanged", prev["msg"]
+            be.edit(place, prev["msg"], text, buttons)
+            prev.update(hash=dig, at=now)
+            return "edited", prev["msg"]
+    rk = "%s:%s" % (place, dig)
+    if rk in state["recent"]:
+        return "duplicate", None
+    if not reply_to and not rate_ok(state, place, now):
+        if not from_queue:
+            job = {"place": place, "text": text, "key": key, "pin": pin, "buttons": buttons, "at": now}
+            same = [i for i, j in enumerate(state["queue"]) if key and j["place"] == place and j.get("key") == key]
+            if same:
+                state["queue"][same[0]] = job       # a newer version of a queued keyed post replaces it
+            else:
+                state["queue"].append(job)
+        return "queued", None
+    mid = be.send(place, text, reply_to=reply_to, buttons=buttons)
+    state["recent"][rk] = now
+    if key:
+        state["posts"]["%s:%s" % (place, key)] = {"msg": mid, "hash": dig, "at": now}
+    if pin:
+        be.pin(place, mid, True)
+        state["pins"][mid] = {"place": place, "text": text[:120], "at": now}
+    return "sent", mid
+
+
+def flush(state, be, now=None):
+    """Send queued posts in order while the cap allows. Returns how many went out."""
+    sent, keep = 0, []
+    for job in state["queue"]:
+        st, _ = post(state, be, job["place"], job["text"], job.get("key"), job.get("pin"), None, job.get("buttons"),
+                     now=now, from_queue=True)
+        if st == "queued":
+            keep.append(job)
+        else:
+            sent += st == "sent"
+    state["queue"] = keep
+    return sent
+
+
+def ack(state, be, mid):
+    p = state["pins"].pop(str(mid), None)
+    if p:
+        be.pin(p["place"], str(mid), False)
+    return p is not None
+
+
+def index_add(state, be, place, title, link, date=None, now=None):
+    items = [i for i in state["index"].get(place, []) if i["link"] != link]
+    items.insert(0, {"title": title, "link": link, "date": date or C.iso(now)[:10]})
+    state["index"][place] = items
+    return post(state, be, place, index_text(state, place), key=INDEX_KEY, now=now)
+
+
+def index_text(state, place):
+    lines = ["INDEX · %s (newest first)" % place]
+    lines += ["%s  %s  %s" % (i["date"], i["title"], i["link"]) for i in state["index"].get(place, [])]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ CLI
+def run(fn):
+    """Run fn(state, backend) under the state lock and save. Returns fn's result."""
+    path = state_path()
+    with C.locked(path):
+        state = C.load_json(path, None) or empty_state()
+        for k, v in empty_state().items():
+            state.setdefault(k, v)
+        out = fn(state, backend(state))
+        C.save_json(path, state)
+    return out
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-report", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("post")
+    p.add_argument("place")
+    p.add_argument("text")
+    p.add_argument("--key")
+    p.add_argument("--pin", action="store_true")
+    p.add_argument("--reply-to")
+    p.add_argument("--buttons", help=argparse.SUPPRESS)   # JSON inline keyboard, used by aqos-decide
+    ix = sub.add_parser("index").add_subparsers(dest="sub", required=True)
+    a = ix.add_parser("add")
+    a.add_argument("place")
+    a.add_argument("title")
+    a.add_argument("link")
+    a.add_argument("--date")
+    ix.add_parser("list").add_argument("place")
+    pn = sub.add_parser("pins").add_subparsers(dest="sub", required=True)
+    pn.add_parser("list")
+    sub.add_parser("ack").add_argument("id")
+    sub.add_parser("flush")
+    a = ap.parse_args(argv)
+    place = getattr(a, "place", None)
+    if place and not PLACE_RE.match(place):
+        ap.error("place must be lowercase letters, digits, - or _")
+    try:
+        if a.cmd == "post":
+            text = sys.stdin.read() if a.text == "-" else a.text
+            if not text.strip():
+                ap.error("empty text")
+            buttons = json.loads(a.buttons) if a.buttons else None
+            st, mid = run(lambda s, be: post(s, be, a.place, text.strip(), a.key, a.pin, a.reply_to, buttons))
+            print("%s%s" % (st, (" #%s" % mid) if mid else ""))
+        elif a.cmd == "index" and a.sub == "add":
+            st, mid = run(lambda s, be: index_add(s, be, a.place, a.title, a.link, a.date))
+            print("index %s%s" % (st, (" #%s" % mid) if mid else ""))
+        elif a.cmd == "index":
+            print(run(lambda s, be: index_text(s, a.place)))
+        elif a.cmd == "pins":
+            for mid, p in sorted(run(lambda s, be: dict(s["pins"])).items(), key=lambda kv: kv[1]["at"]):
+                print("#%s  %s  %s  %s" % (mid, p["place"], C.iso(p["at"]), p["text"]))
+        elif a.cmd == "ack":
+            ok = run(lambda s, be: ack(s, be, a.id))
+            print("unpinned #%s" % a.id if ok else "not a tracked pin: #%s" % a.id)
+            return 0 if ok else 1
+        elif a.cmd == "flush":
+            print("flushed %d" % run(flush))
+    except RuntimeError as e:
+        C.log("aqos-report", "failed: %s" % e)
+        print("aqos-report: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

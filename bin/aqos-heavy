@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# aqos-heavy — run a HEAVY command (build, compile, test suite, headless browser, render) through ONE global queue,
+# capped and at idle priority, on this box or on a build box. Output streams back; the exit code is the job's.
+#
+# Why: agents start builds whenever they like. On a steering box that blocks the threads and tunnels a human uses;
+# on a shared build box, ten builds at once take it down. One queue with a few slots and resource gates fixes both.
+#
+# Usage:
+#   aqos-heavy [--here] [--] <command...>   a single string with shell characters runs with bash -c (pipes, && work)
+#   aqos-heavy --status                     load, slots and the queue (on the build box when AQOS_BUILD_HOST is set)
+#   aqos-heavy --help
+# Where it runs:
+#   AQOS_BUILD_HOST set (and no --here): the work tree (git top level, else this folder) is rsynced to
+#     $AQOS_BUILD_HOST:$AQOS_BUILD_DIR/<repo>-<hash>/, the job runs there through that box's queue
+#     ($AQOS_REMOTE_HEAVY --here), then changed files come back (never .git; AQOS_HEAVY_PULL=0 skips).
+#   otherwise: here, through the local queue.
+# The queue: at most AQOS_HEAVY_SLOTS jobs at once (flock slots), first come first served, position printed while
+#   waiting. A job starts only when load1 <= AQOS_HEAVY_MAX_LOAD, MemAvailable >= AQOS_HEAVY_MIN_MB and free disk
+#   >= AQOS_HEAVY_MIN_DISK_GB; it gives up after AQOS_HEAVY_WAIT_SEC (exit 75).
+#   Runs under: systemd-run --user --scope -p CPUQuota -p MemoryMax (when a user bus exists and AQOS_HEAVY_SYSTEMD!=0),
+#   ionice -c3 (when present), nice -n 19.
+# Env (defaults): AQOS_HOME (~/.aqos)  AQOS_HEAVY_STATE ($AQOS_HOME/heavy)  AQOS_HEAVY_SLOTS (2)
+#   AQOS_HEAVY_MAX_LOAD (2 x cores)  AQOS_HEAVY_MIN_MB (2048)  AQOS_HEAVY_MIN_DISK_GB (5)  AQOS_HEAVY_WAIT_SEC (7200)
+#   AQOS_HEAVY_POLL_SEC (10)  AQOS_HEAVY_CPU (200%)  AQOS_HEAVY_MEM (6G)  AQOS_HEAVY_SYSTEMD (1)  AQOS_HEAVY_PULL (1)
+#   AQOS_BUILD_HOST (unset)  AQOS_BUILD_DIR (aqos-build, relative to the remote home)  AQOS_REMOTE_HEAVY (aqos-heavy)
+# Exit codes: the job's own; 75 = busy, gave up waiting or build box unreachable (not run); 2 = refused / usage.
+# Never kills or signals other processes (kill -0 only checks whether a queued job is still alive). Prints no secrets.
+set -uo pipefail
+
+usage() { sed -n '3,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; }
+ncpu() { nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1; }
+
+AQOS_HOME=${AQOS_HOME:-$HOME/.aqos}; AQOS_HOME=${AQOS_HOME/#\~/$HOME}
+STATE=${AQOS_HEAVY_STATE:-$AQOS_HOME/heavy}
+SLOTS=${AQOS_HEAVY_SLOTS:-2}
+MAXL=${AQOS_HEAVY_MAX_LOAD:-$(( $(ncpu) * 2 ))}
+MIN_MB=${AQOS_HEAVY_MIN_MB:-2048}
+MIN_DISK=${AQOS_HEAVY_MIN_DISK_GB:-5}
+LIMIT=${AQOS_HEAVY_WAIT_SEC:-7200}
+POLL=${AQOS_HEAVY_POLL_SEC:-10}
+CPUQ=${AQOS_HEAVY_CPU:-200%}
+MEMMAX=${AQOS_HEAVY_MEM:-6G}
+HOST=${AQOS_BUILD_HOST:-}
+HERE=0; STATUS=0
+me=$(hostname 2>/dev/null | cut -d. -f1)
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --here) HERE=1; shift ;;
+    --status) STATUS=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "aqos-heavy: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+command -v flock >/dev/null || { echo "aqos-heavy: needs flock (util-linux); not run" >&2; exit 2; }
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6)
+REMOTE_BIN=${AQOS_REMOTE_HEAVY:-aqos-heavy}
+
+read_state() {
+  LOAD=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)
+  AV=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null); AV=${AV:-999999}
+  DF=$(df -P -k "$STATE" 2>/dev/null | awk 'NR==2{print int($4/1048576)}'); DF=${DF:-999}
+}
+why_not() {
+  local w=""
+  awk -v l="$LOAD" -v m="$MAXL" 'BEGIN{exit !(l+0 > m+0)}' && w="load $LOAD > $MAXL"
+  [ "$AV" -lt "$MIN_MB" ] && w="${w:+$w, }${AV} MB free < $MIN_MB"
+  [ "$DF" -lt "$MIN_DISK" ] && w="${w:+$w, }disk ${DF} GB < $MIN_DISK"
+  printf '%s' "$w"
+}
+
+# ---------------------------------------------------------------- status
+if [ "$STATUS" = 1 ]; then
+  if [ -n "$HOST" ] && [ "$HERE" = 0 ]; then exec "${SSH[@]}" "$HOST" "$REMOTE_BIN" --here --status </dev/null; fi
+  mkdir -p "$STATE/queue"; read_state
+  printf '%s: load1 %s (max %s) on %s cores, %s MB available, %s GB disk free\n' "$me" "$LOAD" "$MAXL" "$(ncpu)" "$AV" "$DF"
+  for i in $(seq 1 "$SLOTS"); do
+    if [ -e "$STATE/slot.$i" ] && ! flock -n "$STATE/slot.$i" true 2>/dev/null; then
+      printf '  slot %s: busy  %s\n' "$i" "$(cat "$STATE/running.$i" 2>/dev/null)"
+    else printf '  slot %s: free\n' "$i"; fi
+  done
+  n=0
+  for t in $(ls "$STATE/queue" 2>/dev/null | sort); do
+    kill -0 "${t##*-}" 2>/dev/null || continue
+    n=$((n+1)); printf '  queued #%s  %s\n' "$n" "$(cat "$STATE/queue/$t" 2>/dev/null)"
+  done
+  [ "$n" = 0 ] && echo "  queue: empty"
+  exit 0
+fi
+[ $# -ge 1 ] || { usage >&2; exit 2; }
+if [ $# -eq 1 ] && [[ "$1" == *[\ \|\&\;\<\>\$]* ]]; then set -- bash -c "$1"; fi
+CMDSTR="$*"
+
+# ---------------------------------------------------------------- ship to the build box
+if [ -n "$HOST" ] && [ "$HERE" = 0 ]; then
+  ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+  case "$ROOT" in /|"$HOME"|/home|/opt|/usr|/tmp) echo "aqos-heavy: run it inside a project folder (not $ROOT)" >&2; exit 2 ;; esac
+  SUB=${PWD#"$ROOT"}
+  hash=$(printf '%s:%s' "$me" "$ROOT" | (sha1sum 2>/dev/null || shasum) | cut -c1-10)
+  RDIR="${AQOS_BUILD_DIR:-aqos-build}/$(basename "$ROOT")-$hash"
+  echo "aqos-heavy: sending $ROOT to $HOST:$RDIR" >&2
+  "${SSH[@]}" "$HOST" "mkdir -p $(printf '%q' "$RDIR")" </dev/null \
+    || { echo "aqos-heavy: $HOST does not answer; not run" >&2; exit 75; }
+  rsync -a --delete -e "${SSH[*]}" "$ROOT/" "$HOST:$RDIR/" </dev/null \
+    || { echo "aqos-heavy: sync to $HOST failed; not run" >&2; exit 75; }
+  qcmd=$(printf '%q ' "$@")
+  "${SSH[@]}" "$HOST" "cd $(printf '%q' "$RDIR$SUB") && AQOS_HEAVY_FROM=$(printf '%q' "$me:$ROOT") exec $REMOTE_BIN --here -- $qcmd" </dev/null
+  rc=$?
+  if [ "${AQOS_HEAVY_PULL:-1}" = 1 ] && [ "$rc" != 75 ]; then
+    rsync -a --update --exclude=.git -e "${SSH[*]}" "$HOST:$RDIR/" "$ROOT/" </dev/null \
+      || echo "aqos-heavy: copying results back failed (they are in $HOST:$RDIR)" >&2
+  fi
+  exit $rc
+fi
+
+# ---------------------------------------------------------------- the queue
+mkdir -p "$STATE/queue" 2>/dev/null || { echo "aqos-heavy: cannot use $STATE; not run" >&2; exit 75; }
+FROM=${AQOS_HEAVY_FROM:-$me:$PWD}
+TICKET="$STATE/queue/$(date +%s%N)-$$"
+printf '%s  %s  %s\n' "$(date -u +%H:%M:%SZ)" "$FROM" "${CMDSTR:0:140}" > "$TICKET"
+trap 'rm -f "$TICKET"' EXIT
+trap 'rm -f "$TICKET"; exit 130' INT TERM HUP
+SLOT=""; lastmsg=""; START=$SECONDS
+while :; do
+  pos=0; i=0
+  for t in $(ls "$STATE/queue" 2>/dev/null | sort); do
+    kill -0 "${t##*-}" 2>/dev/null || { rm -f "$STATE/queue/$t"; continue; }   # liveness probe, not a signal
+    i=$((i+1)); [ "$STATE/queue/$t" = "$TICKET" ] && { pos=$i; break; }
+  done
+  read_state; why="queued behind $((pos-1)) job(s)"
+  if [ "$pos" = 1 ]; then
+    why=$(why_not)
+    if [ -z "$why" ]; then
+      for s in $(seq 1 "$SLOTS"); do
+        { exec 8>>"$STATE/slot.$s"; } 2>/dev/null || continue
+        if flock -n 8; then SLOT=$s; break; fi
+        exec 8>&-
+      done
+      [ -n "$SLOT" ] && break
+      why="all $SLOTS slots busy"
+    fi
+  fi
+  msg="aqos-heavy: queued #$pos on $me — $why"
+  [ "$msg" != "$lastmsg" ] && { echo "$msg (aqos-heavy --status shows the line)" >&2; lastmsg=$msg; }
+  if [ $((SECONDS - START)) -ge "$LIMIT" ]; then
+    echo "aqos-heavy: gave up after $((SECONDS - START))s in the queue on $me ($why). Not run." >&2
+    exit 75
+  fi
+  sleep "$POLL"
+done
+rm -f "$TICKET"
+trap ': > "$STATE/running.$SLOT"' EXIT
+printf '%s  %s  %s\n' "$(date -u +%H:%M:%SZ)" "$FROM" "${CMDSTR:0:140}" > "$STATE/running.$SLOT"
+echo "aqos-heavy: running on $me in slot $SLOT/$SLOTS (nice 19, idle IO, CPU <= $CPUQ, memory <= $MEMMAX)" >&2
+PRE=(nice -n 19)
+command -v ionice >/dev/null && PRE=(ionice -c3 nice -n 19)
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+if [ "${AQOS_HEAVY_SYSTEMD:-1}" != 0 ] && [ -S "$XDG_RUNTIME_DIR/bus" ] && command -v systemd-run >/dev/null; then
+  systemd-run --user --scope --quiet --collect -p CPUQuota="$CPUQ" -p MemoryMax="$MEMMAX" -- "${PRE[@]}" "$@" 8>&-
+else
+  "${PRE[@]}" "$@" 8>&-
+fi
+exit $?

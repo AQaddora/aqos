@@ -1,0 +1,6 @@
+{
+  "pages": {
+    "acme-pitch": {"owner": "steer-1:thread-1234", "project": "acme-web", "place": "acme"},
+    "acme-api-review": {"owner": "steer-1:thread-5678", "project": "acme-api"}
+  }
+}

@@ -1,0 +1,20 @@
+{
+ "title": "AQOS Explained",
+ "subtitle": "One voice note, a fleet at work. How the operating system behind the builder really runs: dispatch, maestros, the fleet bus, QA, and deploy on green.",
+ "file": "AQOS-Explained-EN.pdf",
+ "bookno": "BOOK 05",
+ "accent": "#E10E1F",
+ "deep": "#0A0A0F",
+ "series": "Entry Steps to the AI World",
+ "author": "Ahmed Qaddoura",
+ "date": "November 2026",
+ "running": "AQOS Explained",
+ "motif": "aqos",
+ "colophon": [
+  "First edition, November 2026.",
+  "Book 5 of the series Entry Steps to the AI World. Book 1: Terminal Explained. Book 2: GitHub Explained. Book 3: DevTools Explained. Book 4: The Loop Explained.",
+  "How this book was verified: every mechanism was checked read-only against the running system on 5 October 2026. Statements are marked as read in the code, as documented, or not confirmed.",
+  "Client and project names are left out on purpose. Session names such as `M-SHOP` are placeholders."
+ ],
+ "edition": "First Edition · 2026"
+}

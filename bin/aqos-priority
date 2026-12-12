@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""aqos-priority — which project goes first, which account a new agent thread uses, and which box it runs on.
+
+Why: a fleet shares a few model accounts (each with weekly and 5-hour limits) and a few boxes. When they run short,
+the most important work must still get an account and the least-loaded box, and nothing should start on a limited
+account or run one account on several machines at once (providers flag that).
+
+Rules:
+  priority   projects -> priority 1 (highest) .. N from AQOS_PRIORITY_FILE (first matching "match" regex, else "default").
+  room       an account has room when it is not limited (limited_until in the future), weekly_used < room_ceiling and
+             five_hour_used < five_hour_ceiling (percent).
+  scope      an account tagged "scope": "org-b" serves only projects with the same scope; untagged accounts serve
+             untagged projects. Keeps a separate organisation's work and accounts apart.
+  one box    an account busy on another box is not offered for this box.
+  rank       least used first: weekly_used + 0.5 * five_hour_used, then fewest busy boxes.
+  reserve    when only 1..few accounts with room are left in the pool, the best is kept for priority <= reserve_upto;
+             a lower-priority start takes the next one, or is queued when the best is the only one (exit 3).
+  place      boxes that have the project, ranked by load per core (+ "weight"); priority > reserve_upto avoids boxes over
+             max_load_per_core or max_disk_pct while any other box is fine.
+Usage:
+  aqos-priority of <project>
+  aqos-priority explain                            what each priority would get right now
+  aqos-priority pick-account [--project P] [--box B]
+  aqos-priority place <project>
+Files: AQOS_PRIORITY_FILE ($AQOS_HOME/priority.json), AQOS_USAGE_FILE ($AQOS_HOME/usage.json),
+       AQOS_BOXES_FILE ($AQOS_HOME/boxes.json). Examples in config/*.example.json.
+Exit: 0 ok, 1 no box has the project, 2 usage, 3 queued: account reserved for higher priority, 4 no account with room.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+import aqos_common as C  # noqa: E402
+
+DEFAULTS = {"default": 5, "few": 2, "reserve_upto": 2, "room_ceiling": 90, "five_hour_ceiling": 95,
+            "max_load_per_core": 0.9, "max_disk_pct": 80, "projects": []}
+
+
+def load_cfg():
+    cfg = dict(DEFAULTS)
+    cfg.update(C.load_json(C.env_path("AQOS_PRIORITY_FILE", "priority.json"), {}) or {})
+    return cfg
+
+
+def priority_of(project, cfg):
+    """(priority, name, scope) for a project name / folder / remote URL."""
+    text = project or ""
+    for p in cfg.get("projects", []):
+        if re.search(p.get("match") or re.escape(p["name"]), text, re.I):
+            return int(p["priority"]), p["name"], p.get("scope") or None
+    return int(cfg["default"]), "default", None
+
+
+def has_room(a, cfg, now):
+    lim = C.parse_time(a.get("limited_until"))
+    return ((lim is None or lim <= now) and float(a.get("weekly_used", 50)) < cfg["room_ceiling"]
+            and float(a.get("five_hour_used", 0)) < cfg["five_hour_ceiling"])
+
+
+def rank(a):
+    return (float(a.get("weekly_used", 50)) + 0.5 * float(a.get("five_hour_used", 0)), len(a.get("busy_on") or []), a["id"])
+
+
+def pool(accounts, scope, box, cfg, now):
+    """Accounts this start may use, best first."""
+    out = []
+    for a in accounts:
+        if (a.get("scope") or None) != scope or not has_room(a, cfg, now):
+            continue
+        if box and any(b != box for b in a.get("busy_on") or []):
+            continue          # one account, one machine
+        out.append(a)
+    return sorted(out, key=rank)
+
+
+def pick_account(accounts, prio, scope=None, box=None, cfg=None, now=None):
+    """Returns (account id or None, reserved id or None, reason)."""
+    cfg = cfg or dict(DEFAULTS)
+    now = time.time() if now is None else now
+    ranked = pool(accounts, scope, box, cfg, now)
+    if not ranked:
+        return None, None, "no %saccount with room%s" % (("%s " % scope) if scope else "", (" for " + box) if box else "")
+    if prio <= cfg["reserve_upto"] or len(ranked) > cfg["few"]:
+        return ranked[0]["id"], None, "best account with room"
+    best = ranked[0]["id"]
+    if len(ranked) == 1:
+        return None, best, ("queued: account reserved for higher priority — %s is the only account with room and is kept "
+                            "for priority <= %d; this start is priority %d" % (best, cfg["reserve_upto"], prio))
+    return ranked[1]["id"], best, "only %d accounts with room; %s is kept for priority <= %d" % (len(ranked), best, cfg["reserve_upto"])
+
+
+def place(boxes, project, prio, cfg=None):
+    """Boxes that have the project, best first: [(box, score, note)]."""
+    cfg = cfg or dict(DEFAULTS)
+    have = [b for b in boxes if project in (b.get("projects") or []) or "*" in (b.get("projects") or [])]
+    rows = []
+    for b in have:
+        per = float(b.get("load1", 0)) / max(int(b.get("cores", 1)), 1)
+        hot = per > cfg["max_load_per_core"] or float(b.get("disk_used_pct", 0)) > cfg["max_disk_pct"]
+        rows.append((b["name"], round(per + float(b.get("weight", 0)), 3), hot))
+    avoid = prio > cfg["reserve_upto"] and any(not hot for _, _, hot in rows)
+    rows.sort(key=lambda r: ((r[2] and avoid), r[1], r[0]))
+    return [(n, s, "hot" if hot else "ok") for n, s, hot in rows]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="aqos-priority", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("of").add_argument("project")
+    sub.add_parser("explain")
+    p = sub.add_parser("pick-account")
+    p.add_argument("--project", default=os.getcwd())
+    p.add_argument("--box")
+    sub.add_parser("place").add_argument("project")
+    a = ap.parse_args(argv)
+    cfg = load_cfg()
+    usage = (C.load_json(C.env_path("AQOS_USAGE_FILE", "usage.json"), {}) or {}).get("accounts", [])
+    if a.cmd == "of":
+        n, name, scope = priority_of(a.project, cfg)
+        print("%d %s%s" % (n, name, (" scope=" + scope) if scope else ""))
+    elif a.cmd == "explain":
+        now = time.time()
+        for acc in sorted(usage, key=rank):
+            print("%-16s weekly %3.0f%%  5h %3.0f%%  %s%s%s" % (
+                acc["id"], float(acc.get("weekly_used", 50)), float(acc.get("five_hour_used", 0)),
+                "room" if has_room(acc, cfg, now) else "NO ROOM", ("  scope=" + acc["scope"]) if acc.get("scope") else "",
+                ("  busy on " + ",".join(acc["busy_on"])) if acc.get("busy_on") else ""))
+        scopes = sorted({None} | {x.get("scope") for x in cfg["projects"] if x.get("scope")}, key=lambda s: s or "")
+        for scope in scopes:
+            for prio in sorted({int(cfg["default"])} | {int(x["priority"]) for x in cfg["projects"]}):
+                got, kept, why = pick_account(usage, prio, scope, None, cfg, now)
+                print("p%d%s -> %s  (%s)" % (prio, (" [%s]" % scope) if scope else "", got or "QUEUED/NONE", why))
+    elif a.cmd == "pick-account":
+        prio, name, scope = priority_of(a.project, cfg)
+        got, kept, why = pick_account(usage, prio, scope, a.box, cfg)
+        if got:
+            print(got)
+            print("aqos-priority: %s (project %s, priority %d)" % (why, name, prio), file=sys.stderr)
+            return 0
+        print("aqos-priority: %s" % why, file=sys.stderr)
+        if kept:
+            with open(C.home("queue.jsonl"), "a") as f:
+                f.write(json.dumps({"ts": int(time.time()), "project": name, "priority": prio, "reserved": kept}) + "\n")
+            return 3
+        return 4
+    elif a.cmd == "place":
+        boxes = (C.load_json(C.env_path("AQOS_BOXES_FILE", "boxes.json"), {}) or {}).get("boxes", [])
+        prio, name, _ = priority_of(a.project, cfg)
+        rows = place(boxes, name if name != "default" else a.project, prio, cfg)
+        if not rows:
+            print("aqos-priority: no box has %s" % a.project, file=sys.stderr)
+            return 1
+        for n, s, note in rows:
+            print("%s\t%.2f\t%s" % (n, s, note))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

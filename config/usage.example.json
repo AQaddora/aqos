@@ -1,0 +1,9 @@
+{
+  "updated": "2026-01-01T12:00:00Z",
+  "accounts": [
+    {"id": "acct-a", "weekly_used": 35, "five_hour_used": 10, "limited_until": null, "busy_on": ["steer-1"]},
+    {"id": "acct-b", "weekly_used": 62, "five_hour_used": 0, "limited_until": null, "busy_on": []},
+    {"id": "acct-c", "weekly_used": 100, "five_hour_used": 0, "limited_until": "2026-01-03T00:00:00Z", "busy_on": []},
+    {"id": "acct-orgb", "weekly_used": 20, "five_hour_used": 0, "limited_until": null, "busy_on": [], "scope": "org-b"}
+  ]
+}
