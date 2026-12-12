@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """aqos-kb — the fleet's knowledge base as its memory: plain markdown files any agent (or human) can read and grep.
 
 Why: agents forget between sessions. Rules, traps and runbooks go in one shared KB instead of per-agent memory files,

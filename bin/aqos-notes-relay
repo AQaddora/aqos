@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """aqos-notes-relay — move reviewer notes left on published pages into the KB and to the agent that owns the page.
 
 Why: people review agent output on a web page (a pitch, a report, a preview) and leave notes there. Those notes must

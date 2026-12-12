@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """aqos-priority — which project goes first, which account a new agent thread uses, and which box it runs on.
 
 Why: a fleet shares a few model accounts (each with weekly and 5-hour limits) and a few boxes. When they run short,

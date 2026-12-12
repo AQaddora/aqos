@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """aqos-hygiene — the session and PR sweep a steerer runs after each batch of work and before going idle.
 
 Why: agent fleets leak. Finished threads pile up, PRs get superseded and forgotten, and threads that stopped on a

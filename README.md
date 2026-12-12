@@ -1,5 +1,7 @@
 # AQOS
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A small operating system for running a fleet of AI coding agents with one human in charge.
 
 AQOS came out of a real fleet: a few Linux servers running dozens of Claude Code and Codex threads for several
@@ -58,5 +60,14 @@ once. Secrets stay in the vault. The full list, with reasons: [doctrine/PRINCIPL
 
 ## Licence
 
-Apache-2.0, see [LICENSE](LICENSE). Third-party material keeps its own licence and notice
-(see [NOTICE](NOTICE) and [skills/README.md](skills/README.md)).
+AQOS is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attribution. Code files
+carry an `SPDX-License-Identifier: Apache-2.0` header.
+
+Third-party material keeps its own licence:
+
+| path | origin | licence | compatible with Apache-2.0 |
+|---|---|---|---|
+| `skills/humanize-writing/` | derived from [haidrrrry/humanize-ai-writing](https://github.com/haidrrrry/humanize-ai-writing); upstream notice in [its NOTICE.md](skills/humanize-writing/NOTICE.md) | MIT (upstream part) | yes |
+
+Skill sets listed in [skills/README.md](skills/README.md) (superpowers, Matt Pocock's skills, HyperFrames,
+Anthropic's skills) are linked, not included.

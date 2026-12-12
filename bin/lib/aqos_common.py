@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """aqos_common — small shared helpers for the AQOS tools (stdlib only).
 
 State lives in $AQOS_HOME (default ~/.aqos). Every JSON write is atomic (temp file + rename) and callers that

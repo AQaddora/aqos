@@ -46,6 +46,6 @@ Thanks to their authors.
 
 ## Licence
 
-The skills written for AQOS are under this repository's licence. `humanize-writing` adapts
+The skills written for AQOS are under this repository's licence, Apache-2.0. `humanize-writing` adapts
 [haidrrrry/humanize-ai-writing](https://github.com/haidrrrry/humanize-ai-writing) and keeps its
 upstream MIT notice in [`humanize-writing/NOTICE.md`](humanize-writing/NOTICE.md).

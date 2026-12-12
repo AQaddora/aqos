@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 # aqos-heavy — run a HEAVY command (build, compile, test suite, headless browser, render) through ONE global queue,
 # capped and at idle priority, on this box or on a build box. Output streams back; the exit code is the job's.
 #
@@ -27,7 +28,7 @@
 # Never kills or signals other processes (kill -0 only checks whether a queued job is still alive). Prints no secrets.
 set -uo pipefail
 
-usage() { sed -n '2,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '3,/^set -uo/p' "$0" | grep '^#' | sed 's/^# \{0,1\}//'; }
 ncpu() { nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1; }
 
 AQOS_HOME=${AQOS_HOME:-$HOME/.aqos}; AQOS_HOME=${AQOS_HOME/#\~/$HOME}

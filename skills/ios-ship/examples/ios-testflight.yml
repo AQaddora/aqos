@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 # Example: build an xcodegen Swift app and upload it to TestFlight from a GitHub-hosted macOS runner.
 #
 # Copy to .github/workflows/ios-testflight.yml and adjust the env block below.

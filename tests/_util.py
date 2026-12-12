@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Shared test helpers: load a bin/ tool as a module, and a TestCase with a private $AQOS_HOME."""
 import os
 import shutil

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
 """aqos-guard — keeps a steering box responsive when heavy work runs on it anyway. It never kills anything.
 
 Why: a steering box runs the agent threads and the tunnel a human uses to reach them. One build or headless browser

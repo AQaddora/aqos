@@ -1,9 +1,14 @@
 AQOS
 Copyright 2026 Ahmed Qaddoura (AQaddora)
 
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
 This product includes material from third parties, each under its own licence:
 
-- skills/humanize-writing: derived from haidrrrry/humanize-ai-writing (MIT). See skills/humanize-writing/NOTICE.md.
+- skills/humanize-writing: derived from haidrrrry/humanize-ai-writing
+  (https://github.com/haidrrrry/humanize-ai-writing), Copyright (c) 2025 haidrrrry, MIT License.
+  The upstream licence text is reproduced in skills/humanize-writing/NOTICE.md. Additions made for AQOS
+  are under the Apache License, Version 2.0.
 
-Skills linked from skills/README.md (obra/superpowers, mattpocock/skills, heygen-com/hyperframes, anthropics/skills)
-are not copied into this repository; follow their own licences.
+Skills linked from skills/README.md (obra/superpowers, mattpocock/skills, heygen-com/hyperframes,
+anthropics/skills) are not included in this repository; follow their own licences.
